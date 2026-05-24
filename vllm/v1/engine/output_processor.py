@@ -10,6 +10,7 @@ from typing import Any, cast
 import numpy as np
 import torch
 
+from vllm.intersection.extra_args import INTERSECTION_DISCARD_OUTPUT
 from vllm.lora.request import LoRARequest
 from vllm.outputs import (
     STREAM_FINISHED,
@@ -149,6 +150,7 @@ class RequestState:
         n: int | None = None,
         temperature: float | None = None,
         stream_input: bool = False,
+        discard_output: bool = False,
     ):
         self.request_id = request_id
         self.external_req_id = external_req_id
@@ -169,6 +171,7 @@ class RequestState:
         self.top_p = top_p
         self.n = n
         self.temperature = temperature
+        self.discard_output = discard_output
         self.is_prefilling = True
         self.queue = queue
         self.num_cached_tokens = 0
@@ -235,6 +238,8 @@ class RequestState:
             top_p = sampling_params.top_p
             n = sampling_params.n
             temperature = sampling_params.temperature
+            extra = sampling_params.extra_args or {}
+            discard_output = bool(extra.get(INTERSECTION_DISCARD_OUTPUT))
         else:
             logprobs_processor = None
             detokenizer = None
@@ -242,10 +247,16 @@ class RequestState:
             top_p = None
             n = None
             temperature = None
+            discard_output = False
             assert request.pooling_params is not None
             output_kind = request.pooling_params.output_kind
 
         assert request.external_req_id is not None
+
+        if discard_output:
+            logprobs_processor = None
+            detokenizer = None
+
         return cls(
             request_id=request.request_id,
             external_req_id=request.external_req_id,
@@ -267,6 +278,7 @@ class RequestState:
             log_stats=log_stats,
             stream_interval=stream_interval,
             stream_input=request.resumable,
+            discard_output=discard_output,
         )
 
     def make_request_output(
@@ -608,6 +620,22 @@ class OutputProcessor:
             req_state = self.request_states.get(req_id)
             if req_state is None:
                 # Ignore output for already-aborted request.
+                continue
+
+            if req_state.discard_output:
+                finish_reason = engine_core_output.finish_reason
+                if finish_reason is not None:
+                    self.request_states.pop(req_id)
+                    parent_req = req_state.parent_req
+                    if parent_req and not parent_req.child_requests:
+                        self.parent_requests.pop(parent_req.request_id, None)
+                    if not self.request_states:
+                        self._requests_drained.set()
+                    if not engine_core_output.finished:
+                        reqs_to_abort.append(req_id)
+                    self._update_stats_from_finished(
+                        req_state, finish_reason, iteration_stats
+                    )
                 continue
 
             # 1) Compute stats for this iteration.

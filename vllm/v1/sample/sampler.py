@@ -12,7 +12,12 @@ from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.sample.ops.bad_words import apply_bad_words
 from vllm.v1.sample.ops.logprobs import batched_count_greater_than
 from vllm.v1.sample.ops.penalties import apply_all_penalties
-from vllm.v1.sample.ops.topk_topp_sampler import TopKTopPSampler
+from vllm.v1.sample.ops.intersection_sampler import intersection_sample_pairs
+from vllm.v1.sample.ops.topk_topp_sampler import (
+    TopKTopPSampler,
+    apply_top_k_top_p,
+    random_sample,
+)
 
 _SAMPLING_EPS = 1e-5
 
@@ -278,12 +283,39 @@ class Sampler(nn.Module):
             logits = processor.apply(logits)
 
         # Apply top_k and/or top_p.
-        random_sampled, processed_logprobs = self.topk_topp_sampler(
-            logits,
-            sampling_metadata.generators,
-            sampling_metadata.top_k,
-            sampling_metadata.top_p,
-        )
+        pairs = sampling_metadata.intersection_pairs
+        if pairs is not None and pairs.numel() > 0:
+            # Inline the topk_topp_sampler native path so we can reuse the
+            # masked softmax probs for intersection rows (avoids re-running
+            # top-k/top-p + softmax a second time inside intersection_sampler).
+            masked_logits = apply_top_k_top_p(
+                logits, sampling_metadata.top_k, sampling_metadata.top_p
+            )
+            processed_logprobs = None
+            mode = self.topk_topp_sampler.logprobs_mode
+            if mode == "processed_logits":
+                processed_logprobs = masked_logits
+            elif mode == "processed_logprobs":
+                processed_logprobs = masked_logits.log_softmax(
+                    dim=-1, dtype=torch.float32
+                )
+            probs = masked_logits.softmax(dim=-1, dtype=torch.float32)
+            random_sampled = random_sample(probs, sampling_metadata.generators)
+
+            s_rows = pairs[:, 0].long()
+            t_rows = pairs[:, 1].long()
+            s_probs = probs.index_select(0, s_rows)
+            t_probs = probs.index_select(0, t_rows)
+            pair_tokens = intersection_sample_pairs(s_probs, t_probs)
+            random_sampled[s_rows] = pair_tokens
+            random_sampled[t_rows] = pair_tokens
+        else:
+            random_sampled, processed_logprobs = self.topk_topp_sampler(
+                logits,
+                sampling_metadata.generators,
+                sampling_metadata.top_k,
+                sampling_metadata.top_p,
+            )
 
         if greedy_sampled is None:
             return random_sampled, processed_logprobs

@@ -48,7 +48,12 @@ from vllm.v1.core.sched.request_queue import (
     create_request_queue,
 )
 from vllm.v1.core.sched.utils import check_stop, remove_all
-from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
+from vllm.v1.engine import (
+    EngineCoreEventType,
+    EngineCoreOutput,
+    EngineCoreOutputs,
+    FinishReason,
+)
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.metrics.perf import ModelMetrics, PerfStats
 from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
@@ -1344,6 +1349,7 @@ class Scheduler(SchedulerInterface):
         # to avoid expensive operations inside the loop.
         stopped_running_reqs: set[Request] = set()
         stopped_preempted_reqs: set[Request] = set()
+        intersection_partners_to_finish: set[str] = set()
         for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
             assert num_tokens_scheduled > 0
             if failed_kv_load_req_ids and req_id in failed_kv_load_req_ids:
@@ -1483,6 +1489,24 @@ class Scheduler(SchedulerInterface):
                     stopped_running_reqs.add(request)
                 else:
                     stopped_preempted_reqs.add(request)
+                sp = request.sampling_params
+                if sp and sp.extra_args:
+                    if sp.extra_args.get("intersection_role") == "student":
+                        pair_id = sp.extra_args.get("intersection_pair_id")
+                        if pair_id is not None:
+                            for rid, req in self.requests.items():
+                                if req.is_finished():
+                                    continue
+                                other = req.sampling_params
+                                if not other or not other.extra_args:
+                                    continue
+                                if (
+                                    other.extra_args.get("intersection_role")
+                                    == "teacher"
+                                    and other.extra_args.get("intersection_pair_id")
+                                    == pair_id
+                                ):
+                                    intersection_partners_to_finish.add(rid)
 
             # Extract sample logprobs if needed.
             if (
@@ -1543,6 +1567,31 @@ class Scheduler(SchedulerInterface):
                         finish_reason=request.get_finished_reason(),
                         events=request.take_events(),
                         trace_headers=request.trace_headers,
+                    )
+                )
+
+        if intersection_partners_to_finish:
+            # Capture client_index before requests are freed so we can route
+            # the synthetic ABORT output below.
+            partner_client_idx: dict[str, int] = {}
+            for rid in intersection_partners_to_finish:
+                req = self.requests.get(rid)
+                if req is not None:
+                    partner_client_idx[rid] = req.client_index
+            self.finish_requests(
+                intersection_partners_to_finish,
+                RequestStatus.FINISHED_ABORTED,
+            )
+            # Emit a synthetic EngineCoreOutput with finish_reason=ABORT so
+            # OutputProcessor pops the teacher's RequestState. Without this the
+            # teacher row stays in request_states forever and the engine loops
+            # indefinitely (LLMEngine.step() does not consult finished_requests).
+            for rid, client_idx in partner_client_idx.items():
+                outputs[client_idx].append(
+                    EngineCoreOutput(
+                        request_id=rid,
+                        new_token_ids=[],
+                        finish_reason=FinishReason.ABORT,
                     )
                 )
 

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Datastructures defining a GPU input batch
 
+import os
 from dataclasses import dataclass
 from typing import cast
 
@@ -9,6 +10,13 @@ import numpy as np
 import torch
 
 from vllm.config.reasoning import ReasoningConfig
+
+# When set, intersection pairs stay in inside-think phase for the whole
+# generation: skip the per-step .item() sync used to detect think-close.
+# Used to measure the cost of phase tracking and as a teacher-guided-everywhere
+# benchmarking mode.
+_INTERSECTION_ALWAYS = os.environ.get("VLLM_INTERSECTION_ALWAYS", "0") == "1"
+
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.pooling_params import PoolingParams
@@ -284,6 +292,12 @@ class InputBatch:
         # Store last speculative tokens for sampler.
         self.spec_token_ids: list[list[int]] = [[] for _ in range(max_num_reqs)]
 
+        # Intersection sampling (req_id-keyed; survives batch reorder).
+        self.intersection_role: dict[str, str] = {}
+        self.intersection_pair_id: dict[str, int] = {}
+        self.intersection_inside_think: dict[str, bool] = {}
+        self.think_close_token_id: dict[str, int] = {}
+
         # This is updated each time the batch constituents change.
         self.sampling_metadata = self._make_sampling_metadata()
 
@@ -478,6 +492,18 @@ class InputBatch:
             # No LoRA
             self.request_lora_mapping[req_index] = 0
 
+        if sampling_params := request.sampling_params:
+            extra = sampling_params.extra_args or {}
+            role = extra.get("intersection_role")
+            if role in ("student", "teacher"):
+                self.intersection_role[req_id] = role
+                if (pair_id := extra.get("intersection_pair_id")) is not None:
+                    self.intersection_pair_id[req_id] = int(pair_id)
+                self.intersection_inside_think[req_id] = True
+                self.think_close_token_id[req_id] = int(
+                    extra.get("think_close_token_id", 151649)
+                )
+
         return req_index
 
     def update_req_spec_token_ids(
@@ -541,6 +567,11 @@ class InputBatch:
             self.pooling_params.pop(req_id, None)
             self.pooling_states.pop(req_id, None)
             return req_index
+
+        self.intersection_role.pop(req_id, None)
+        self.intersection_pair_id.pop(req_id, None)
+        self.intersection_inside_think.pop(req_id, None)
+        self.think_close_token_id.pop(req_id, None)
 
         self.greedy_reqs.discard(req_id)
         self.random_reqs.discard(req_id)
@@ -911,6 +942,8 @@ class InputBatch:
                     req_index = self.req_id_to_index[req_id]
                     logprob_token_ids_by_index[req_index] = token_ids
 
+        intersection_pairs = self._build_intersection_pairs(num_reqs)
+
         return SamplingMetadata(
             temperature=temperature,
             all_greedy=self.all_greedy,
@@ -931,6 +964,7 @@ class InputBatch:
             bad_words_token_ids=self.bad_words_token_ids,
             logitsprocs=self.logitsprocs,
             thinking_budget_state_holder=self.thinking_budget_state_holder,
+            intersection_pairs=intersection_pairs,
         )
 
     def get_pooling_params(self) -> list[PoolingParams]:
@@ -972,6 +1006,66 @@ class InputBatch:
         for i in range(num_reqs):
             prompt_token_ids[i, self.num_prompt_tokens[i] :] = self.vocab_size
         return prompt_token_ids_cpu_tensor
+
+
+    def _build_intersection_pairs(self, num_reqs: int) -> torch.Tensor | None:
+        """Build (num_pairs, 2) tensor of active inside-think student/teacher rows."""
+        if not self.intersection_role:
+            return None
+        by_pair: dict[int, dict[str, int]] = {}
+        for req_id in self._req_ids[:num_reqs]:
+            if not req_id or req_id not in self.intersection_role:
+                continue
+            if not self.intersection_inside_think.get(req_id, False):
+                continue
+            pair_id = self.intersection_pair_id.get(req_id)
+            if pair_id is None:
+                continue
+            role = self.intersection_role[req_id]
+            idx = self.req_id_to_index.get(req_id)
+            if idx is None or idx >= num_reqs:
+                continue
+            by_pair.setdefault(pair_id, {})[role] = idx
+        pairs = [
+            [roles["student"], roles["teacher"]]
+            for roles in by_pair.values()
+            if "student" in roles and "teacher" in roles
+        ]
+        if not pairs:
+            return None
+        return torch.tensor(pairs, device=self.device, dtype=torch.long)
+
+    def update_intersection_phases(self, sampled_token_ids: torch.Tensor) -> None:
+        """Flip pairs to post-think when student samples the think-close token."""
+        if _INTERSECTION_ALWAYS:
+            return
+        if not self.intersection_inside_think:
+            return
+        num_reqs = self.num_reqs
+        for req_id in self._req_ids[:num_reqs]:
+            if not req_id:
+                continue
+            if self.intersection_role.get(req_id) != "student":
+                continue
+            if not self.intersection_inside_think.get(req_id, False):
+                continue
+            idx = self.req_id_to_index.get(req_id)
+            if idx is None:
+                continue
+            token = int(sampled_token_ids[idx, 0].item())
+            if token != self.think_close_token_id.get(req_id, 151649):
+                continue
+            self.intersection_inside_think[req_id] = False
+            pair_id = self.intersection_pair_id.get(req_id)
+            if pair_id is None:
+                continue
+            for other_id in self._req_ids[:num_reqs]:
+                if (
+                    other_id
+                    and self.intersection_pair_id.get(other_id) == pair_id
+                    and self.intersection_role.get(other_id) == "teacher"
+                ):
+                    self.intersection_inside_think[other_id] = False
 
     def make_lora_inputs(
         self, num_scheduled_tokens: np.ndarray, num_sampled_tokens: np.ndarray

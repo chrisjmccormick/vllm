@@ -53,3 +53,6 @@ class SamplingMetadata:
     # When non-None, use ``holder.has_tracked_requests()`` to see if this batch applies
     # thinking-token-budget logits (holder may exist with an empty tracking set).
     thinking_budget_state_holder: ThinkingBudgetStateHolder | None = None
+
+    # Intersection sampling: (num_pairs, 2) with (student_row, teacher_row).
+    intersection_pairs: torch.Tensor | None = None
