@@ -59,6 +59,11 @@ def _inject_kv_into_layer(
         num_pages = dst_kv_cache_layer_shape[1]
         page_size = dst_kv_cache_layer_shape[2]
         flat = dst_kv_cache_layer.reshape(2, num_pages * page_size, -1)
+        if src_kv_cache.dim() == 4:
+            # Bundle layout (2, T, H_kv, D) -> paged layout (2, T, H_kv * D).
+            src_kv_cache = src_kv_cache.reshape(
+                src_kv_cache.shape[0], src_kv_cache.shape[1], -1
+            )
         flat[:, slot_mapping, ...] = src_kv_cache
 
 

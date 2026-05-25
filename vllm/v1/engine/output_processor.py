@@ -630,7 +630,7 @@ class OutputProcessor:
                     if parent_req and not parent_req.child_requests:
                         self.parent_requests.pop(parent_req.request_id, None)
                     if not self.request_states:
-                        self._requests_drained.set()
+                        pass  # all requests drained (teacher discard path)
                     if not engine_core_output.finished:
                         reqs_to_abort.append(req_id)
                     self._update_stats_from_finished(

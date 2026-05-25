@@ -3974,7 +3974,9 @@ class GPUModelRunner(
         if num_reqs == 0:
             return
 
-        block_size = self.input_batch.block_table.block_size
+        # Primary KV cache group (standard attention path for dense models).
+        primary_block_table = self.input_batch.block_table[0]
+        block_size = primary_block_table.block_size
         attn_layers = get_layers_from_vllm_config(self.vllm_config, Attention)
         layer_names = list(attn_layers.keys())
 
@@ -4013,12 +4015,12 @@ class GPUModelRunner(
                 continue
 
             num_blocks = int(
-                self.input_batch.block_table.num_blocks_per_row[req_idx]
+                primary_block_table.num_blocks_per_row[req_idx]
             )
             if num_blocks == 0:
                 continue
             block_ids = (
-                self.input_batch.block_table.block_table.np[
+                primary_block_table.block_table.np[
                     req_idx, :num_blocks
                 ].tolist()
             )
