@@ -172,6 +172,7 @@ class RequestState:
         self.n = n
         self.temperature = temperature
         self.discard_output = discard_output
+        self.intersection_n_disjoint = 0
         self.is_prefilling = True
         self.queue = queue
         self.num_cached_tokens = 0
@@ -383,6 +384,7 @@ class RequestState:
             kv_transfer_params=kv_transfer_params,
             num_cached_tokens=self.num_cached_tokens,
             metrics=self.stats,
+            intersection_n_disjoint=self.intersection_n_disjoint,
         )
 
     def _new_completion_output(
@@ -641,6 +643,9 @@ class OutputProcessor:
             # 1) Compute stats for this iteration.
             self._update_stats_from_output(
                 req_state, engine_core_output, engine_core_timestamp, iteration_stats
+            )
+            req_state.intersection_n_disjoint = (
+                engine_core_output.intersection_n_disjoint
             )
 
             new_token_ids = engine_core_output.new_token_ids

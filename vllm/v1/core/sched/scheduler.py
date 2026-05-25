@@ -1296,6 +1296,9 @@ class Scheduler(SchedulerInterface):
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
         pooler_outputs = model_runner_output.pooler_output
         num_nans_in_logits = model_runner_output.num_nans_in_logits
+        intersection_disjoint_count = (
+            model_runner_output.intersection_disjoint_count
+        )
         kv_connector_output = model_runner_output.kv_connector_output
         cudagraph_stats = model_runner_output.cudagraph_stats
 
@@ -1519,6 +1522,14 @@ class Scheduler(SchedulerInterface):
             if num_nans_in_logits is not None and req_id in num_nans_in_logits:
                 request.num_nans_in_logits = num_nans_in_logits[req_id]
 
+            if (
+                intersection_disjoint_count is not None
+                and req_id in intersection_disjoint_count
+            ):
+                request.intersection_n_disjoint = intersection_disjoint_count[
+                    req_id
+                ]
+
             # Get prompt logprobs for this request.
             prompt_logprobs_tensors = prompt_logprobs_dict.get(req_id)
             if (
@@ -1543,6 +1554,7 @@ class Scheduler(SchedulerInterface):
                         trace_headers=request.trace_headers,
                         routed_experts=routed_experts,
                         num_nans_in_logits=request.num_nans_in_logits,
+                        intersection_n_disjoint=request.intersection_n_disjoint,
                     )
                 )
             else:

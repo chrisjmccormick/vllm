@@ -56,3 +56,5 @@ class SamplingMetadata:
 
     # Intersection sampling: (num_pairs, 2) with (student_row, teacher_row).
     intersection_pairs: torch.Tensor | None = None
+    # Disjoint-nucleus policy when student/teacher top-p supports do not overlap.
+    intersection_disjoint_mode: str | None = None

@@ -3,9 +3,20 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 import torch
 
 MIN_TOKENS_TO_KEEP = 1
+
+DisjointMode = Literal[
+    "student",
+    "student_on_teacher",
+    "teacher_force_top",
+    "teacher_force_sample",
+]
+
+_DISJOINT_EPS = 1e-9
 
 
 def top_p_probs(
@@ -39,16 +50,74 @@ def top_p_probs(
     return torch.softmax(scores, dim=-1, dtype=torch.float32)
 
 
+def is_disjoint(s_probs: torch.Tensor, t_probs: torch.Tensor) -> torch.Tensor:
+    """Return (N,) bool: student and teacher top-p supports do not overlap."""
+    masked = torch.where(s_probs > 0, t_probs, torch.zeros_like(t_probs))
+    return masked.sum(dim=-1) < _DISJOINT_EPS
+
+
+def _student_on_teacher_distribution(
+    s_probs: torch.Tensor,
+    t_probs: torch.Tensor,
+    *,
+    s_full_probs: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Renormalize student mass over the teacher nucleus.
+
+    Uses ``s_full_probs`` (pre-top-p student softmax) when provided so disjoint
+    steps can still rank tokens in the teacher nucleus that fell outside the
+    student's top-p support. Falls back to ``s_probs`` when no teacher token
+    has positive mass.
+    """
+    source = s_full_probs if s_full_probs is not None else s_probs
+    alt = torch.where(t_probs > 0, source, torch.zeros_like(source))
+    alt_tot = alt.sum(dim=-1, keepdim=True)
+    has_support = alt_tot >= _DISJOINT_EPS
+    fallback = s_probs
+    return torch.where(
+        has_support,
+        alt / alt_tot.clamp(min=_DISJOINT_EPS),
+        fallback,
+    )
+
+
+def _teacher_top_distribution(t_probs: torch.Tensor) -> torch.Tensor:
+    out = torch.zeros_like(t_probs)
+    out.scatter_(1, t_probs.argmax(dim=-1, keepdim=True), 1.0)
+    return out
+
+
+def _teacher_sample_distribution(t_probs: torch.Tensor) -> torch.Tensor:
+    return t_probs / t_probs.sum(dim=-1, keepdim=True).clamp(min=_DISJOINT_EPS)
+
+
 def intersection_distribution(
     s_probs: torch.Tensor,
     t_probs: torch.Tensor,
+    *,
+    disjoint_mode: DisjointMode = "student",
+    s_full_probs: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Restrict teacher to student nucleus, renormalize; fall back to student."""
+    """Intersection sample distribution with configurable disjoint handling."""
     masked = torch.where(s_probs > 0, t_probs, torch.zeros_like(t_probs))
     totals = masked.sum(dim=-1, keepdim=True)
-    fallback = totals.squeeze(-1) < 1e-9
-    out = torch.where(fallback.unsqueeze(-1), s_probs, masked / totals.clamp(min=1e-9))
-    return out
+    disjoint = totals.squeeze(-1) < _DISJOINT_EPS
+    intersect = masked / totals.clamp(min=_DISJOINT_EPS)
+
+    if disjoint_mode == "student":
+        disjoint_dist = s_probs
+    elif disjoint_mode == "student_on_teacher":
+        disjoint_dist = _student_on_teacher_distribution(
+            s_probs, t_probs, s_full_probs=s_full_probs
+        )
+    elif disjoint_mode == "teacher_force_top":
+        disjoint_dist = _teacher_top_distribution(t_probs)
+    elif disjoint_mode == "teacher_force_sample":
+        disjoint_dist = _teacher_sample_distribution(t_probs)
+    else:
+        raise ValueError(f"Unknown disjoint_mode: {disjoint_mode!r}")
+
+    return torch.where(disjoint.unsqueeze(-1), disjoint_dist, intersect)
 
 
 def gumbel_sample(probs: torch.Tensor) -> torch.Tensor:
@@ -61,7 +130,16 @@ def gumbel_sample(probs: torch.Tensor) -> torch.Tensor:
 def intersection_sample_pairs(
     s_probs: torch.Tensor,
     t_probs: torch.Tensor,
-) -> torch.Tensor:
-    """Sample one token per pair. s_probs/t_probs: (N, V). Returns (N,) int64."""
-    dist = intersection_distribution(s_probs, t_probs)
-    return gumbel_sample(dist)
+    *,
+    disjoint_mode: DisjointMode = "student",
+    s_full_probs: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sample one token per pair. Returns (tokens, disjoint_mask)."""
+    disjoint = is_disjoint(s_probs, t_probs)
+    dist = intersection_distribution(
+        s_probs,
+        t_probs,
+        disjoint_mode=disjoint_mode,
+        s_full_probs=s_full_probs,
+    )
+    return gumbel_sample(dist), disjoint

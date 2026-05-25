@@ -9,13 +9,18 @@ from typing import cast
 import numpy as np
 import torch
 
-from vllm.config.reasoning import ReasoningConfig
+from vllm.intersection.extra_args import (
+    DEFAULT_INTERSECTION_DISJOINT_MODE,
+    INTERSECTION_DISJOINT_MODE,
+)
 
 # When set, intersection pairs stay in inside-think phase for the whole
 # generation: skip the per-step .item() sync used to detect think-close.
 # Used to measure the cost of phase tracking and as a teacher-guided-everywhere
 # benchmarking mode.
 _INTERSECTION_ALWAYS = os.environ.get("VLLM_INTERSECTION_ALWAYS", "0") == "1"
+
+from vllm.config.reasoning import ReasoningConfig
 
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.inputs import MultiModalFeatureSpec
@@ -296,6 +301,8 @@ class InputBatch:
         self.intersection_role: dict[str, str] = {}
         self.intersection_pair_id: dict[str, int] = {}
         self.intersection_inside_think: dict[str, bool] = {}
+        self.intersection_disjoint_mode: dict[str, str] = {}
+        self.intersection_disjoint_count: dict[str, int] = {}
         self.think_close_token_id: dict[str, int] = {}
 
         # This is updated each time the batch constituents change.
@@ -500,6 +507,14 @@ class InputBatch:
                 if (pair_id := extra.get("intersection_pair_id")) is not None:
                     self.intersection_pair_id[req_id] = int(pair_id)
                 self.intersection_inside_think[req_id] = True
+                self.intersection_disjoint_mode[req_id] = str(
+                    extra.get(
+                        INTERSECTION_DISJOINT_MODE,
+                        DEFAULT_INTERSECTION_DISJOINT_MODE,
+                    )
+                )
+                if role == "student":
+                    self.intersection_disjoint_count[req_id] = 0
                 self.think_close_token_id[req_id] = int(
                     extra.get("think_close_token_id", 151649)
                 )
@@ -571,6 +586,8 @@ class InputBatch:
         self.intersection_role.pop(req_id, None)
         self.intersection_pair_id.pop(req_id, None)
         self.intersection_inside_think.pop(req_id, None)
+        self.intersection_disjoint_mode.pop(req_id, None)
+        self.intersection_disjoint_count.pop(req_id, None)
         self.think_close_token_id.pop(req_id, None)
 
         self.greedy_reqs.discard(req_id)
@@ -943,6 +960,7 @@ class InputBatch:
                     logprob_token_ids_by_index[req_index] = token_ids
 
         intersection_pairs = self._build_intersection_pairs(num_reqs)
+        intersection_disjoint_mode = self._resolve_intersection_disjoint_mode()
 
         return SamplingMetadata(
             temperature=temperature,
@@ -965,6 +983,7 @@ class InputBatch:
             logitsprocs=self.logitsprocs,
             thinking_budget_state_holder=self.thinking_budget_state_holder,
             intersection_pairs=intersection_pairs,
+            intersection_disjoint_mode=intersection_disjoint_mode,
         )
 
     def get_pooling_params(self) -> list[PoolingParams]:
@@ -1034,6 +1053,50 @@ class InputBatch:
         if not pairs:
             return None
         return torch.tensor(pairs, device=self.device, dtype=torch.long)
+
+    def _resolve_intersection_disjoint_mode(self) -> str | None:
+        if not self.intersection_role:
+            return None
+        for req_id, role in self.intersection_role.items():
+            if role == "student":
+                return self.intersection_disjoint_mode.get(
+                    req_id, DEFAULT_INTERSECTION_DISJOINT_MODE
+                )
+        return DEFAULT_INTERSECTION_DISJOINT_MODE
+
+    def record_intersection_disjoint(
+        self,
+        pairs: torch.Tensor,
+        disjoint_mask: torch.Tensor,
+    ) -> None:
+        """Increment per-student disjoint tally for pairs that were disjoint."""
+        if pairs.numel() == 0:
+            return
+        mask = disjoint_mask.detach()
+        if mask.device.type != "cpu":
+            mask = mask.cpu()
+        for i, (s_idx, _) in enumerate(pairs.detach().cpu().tolist()):
+            if not bool(mask[i]):
+                continue
+            req_id = self._req_ids[s_idx]
+            if not req_id or self.intersection_role.get(req_id) != "student":
+                continue
+            self.intersection_disjoint_count[req_id] = (
+                self.intersection_disjoint_count.get(req_id, 0) + 1
+            )
+
+    def snapshot_intersection_disjoint_counts(
+        self, num_reqs: int
+    ) -> dict[str, int] | None:
+        if not self.intersection_disjoint_count:
+            return None
+        out: dict[str, int] = {}
+        for req_id in self._req_ids[:num_reqs]:
+            if not req_id:
+                continue
+            if req_id in self.intersection_disjoint_count:
+                out[req_id] = self.intersection_disjoint_count[req_id]
+        return out or None
 
     def update_intersection_phases(self, sampled_token_ids: torch.Tensor) -> None:
         """Flip pairs to post-think when student samples the think-close token."""
