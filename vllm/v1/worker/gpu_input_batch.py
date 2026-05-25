@@ -297,6 +297,7 @@ class InputBatch:
         self.intersection_pair_id: dict[str, int] = {}
         self.intersection_inside_think: dict[str, bool] = {}
         self.think_close_token_id: dict[str, int] = {}
+        self.external_teacher_kv_id: dict[str, int] = {}
 
         # This is updated each time the batch constituents change.
         self.sampling_metadata = self._make_sampling_metadata()
@@ -503,6 +504,8 @@ class InputBatch:
                 self.think_close_token_id[req_id] = int(
                     extra.get("think_close_token_id", 151649)
                 )
+                if (kv_id := extra.get("external_teacher_kv_id")) is not None:
+                    self.external_teacher_kv_id[req_id] = int(kv_id)
 
         return req_index
 
@@ -572,6 +575,7 @@ class InputBatch:
         self.intersection_pair_id.pop(req_id, None)
         self.intersection_inside_think.pop(req_id, None)
         self.think_close_token_id.pop(req_id, None)
+        self.external_teacher_kv_id.pop(req_id, None)
 
         self.greedy_reqs.discard(req_id)
         self.random_reqs.discard(req_id)

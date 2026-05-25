@@ -53,6 +53,11 @@ from vllm.forward_context import (
     BatchDescriptor,
     set_forward_context,
 )
+from vllm.intersection.kv_bundle import TeacherKVRegistry
+from vllm.intersection.kv_inject import (
+    build_prefix_slot_mapping,
+    inject_teacher_kv_bundle,
+)
 from vllm.logger import init_logger
 from vllm.lora.layers import LoRAMapping, LoRAMappingType
 from vllm.model_executor.layers.attention import Attention, MLAAttention
@@ -886,6 +891,8 @@ class GPUModelRunner(
         # Ephemeral state transferred between execute_model() and sample_tokens().
         self.execute_model_state: ExecuteModelState | None = None
         self.kv_connector_output: KVConnectorOutput | None = None
+        self.teacher_kv_registry = TeacherKVRegistry()
+        self._teacher_kv_injected: set[str] = set()
         self.mamba_state_idx: dict[str, int] = {}
         self._mamba_bufs: mamba_utils.MambaBuffers | None = None
         self.mamba_prev_last_scheduled_idx: CpuGpuBuffer | None = None
@@ -1127,6 +1134,7 @@ class GPUModelRunner(
         for req_id in scheduler_output.finished_req_ids:
             self.requests.pop(req_id, None)
             self.num_prompt_logprobs.pop(req_id, None)
+            self._teacher_kv_injected.discard(req_id)
         self.late_interaction_runner.on_requests_finished(
             scheduler_output.finished_req_ids
         )
@@ -3947,6 +3955,92 @@ class GPUModelRunner(
 
         return slot_mappings_by_gid, slot_mappings_by_layer
 
+    def register_teacher_kv(self, pair_id: int, bundle) -> None:
+        """Stage in-process teacher prefix KV for injection (single-GPU research)."""
+        self.teacher_kv_registry.register(pair_id, bundle, self.device)
+
+    def clear_teacher_kv(self, pair_id: int | None = None) -> None:
+        self.teacher_kv_registry.clear(pair_id)
+
+    def _maybe_inject_teacher_kv(
+        self,
+        scheduler_output: "SchedulerOutput",
+        attn_metadata: AttentionMetadata | dict[str, AttentionMetadata] | None,
+    ) -> None:
+        if not self.teacher_kv_registry:
+            return
+
+        num_reqs = self.input_batch.num_reqs
+        if num_reqs == 0:
+            return
+
+        block_size = self.input_batch.block_table.block_size
+        attn_layers = get_layers_from_vllm_config(self.vllm_config, Attention)
+        layer_names = list(attn_layers.keys())
+
+        for req_idx in range(num_reqs):
+            req_id = self.input_batch.req_ids[req_idx]
+            if req_id is None or req_id in self._teacher_kv_injected:
+                continue
+            if self.input_batch.intersection_role.get(req_id) != "teacher":
+                continue
+            kv_id = self.input_batch.external_teacher_kv_id.get(req_id)
+            if kv_id is None:
+                continue
+            bundle = self.teacher_kv_registry.get(kv_id)
+            if bundle is None:
+                logger.warning(
+                    "Teacher KV bundle %s not registered for request %s",
+                    kv_id,
+                    req_id,
+                )
+                continue
+
+            num_prompt = int(self.input_batch.num_prompt_tokens[req_idx])
+            num_computed = int(self.input_batch.num_computed_tokens_cpu[req_idx])
+            num_scheduled = scheduler_output.num_scheduled_tokens.get(req_id, 0)
+            if num_computed + num_scheduled < num_prompt:
+                continue
+
+            if bundle.num_tokens != num_prompt:
+                logger.warning(
+                    "Teacher KV bundle token count %s != prompt length %s "
+                    "for request %s",
+                    bundle.num_tokens,
+                    num_prompt,
+                    req_id,
+                )
+                continue
+
+            num_blocks = int(
+                self.input_batch.block_table.num_blocks_per_row[req_idx]
+            )
+            if num_blocks == 0:
+                continue
+            block_ids = (
+                self.input_batch.block_table.block_table.np[
+                    req_idx, :num_blocks
+                ].tolist()
+            )
+            slot_mapping = build_prefix_slot_mapping(
+                block_ids, block_size, num_prompt
+            )
+            inject_teacher_kv_bundle(
+                bundle,
+                layer_names=layer_names,
+                static_forward_context=self.compilation_config.static_forward_context,
+                slot_mapping=slot_mapping,
+                attn_metadata=attn_metadata,
+                block_size=block_size,
+            )
+            self._teacher_kv_injected.add(req_id)
+            logger.debug(
+                "Injected teacher KV (bundle=%s, tokens=%s) for request %s",
+                kv_id,
+                num_prompt,
+                req_id,
+            )
+
     def _is_all_reqs_chunked_prefill(self) -> bool:
         """Check if all scheduled requests are marked to discard sampled tokens.
 
@@ -4299,6 +4393,8 @@ class GPUModelRunner(
                 )
                 assert broadcasted is not None
                 logits = broadcasted["logits"]
+
+        self._maybe_inject_teacher_kv(scheduler_output, attn_metadata)
 
         self.execute_model_state = ExecuteModelState(
             scheduler_output,

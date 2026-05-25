@@ -1006,6 +1006,20 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
             reset_running_requests, reset_connector
         )
 
+    def register_teacher_kv(self, pair_id: int, bundle) -> None:
+        """Register in-process teacher prefix KV for injection (single-GPU).
+
+        See ``vllm.intersection.kv_bundle.TeacherKVBundle`` for the tensor
+        contract. Use with ``generate_intersection(..., external_teacher_kv_ids=...)``.
+        """
+        runner = self.llm_engine.model_executor.driver_worker.model_runner
+        runner.register_teacher_kv(pair_id, bundle)
+
+    def clear_teacher_kv(self, pair_id: int | None = None) -> None:
+        """Clear staged teacher KV bundles on the worker."""
+        runner = self.llm_engine.model_executor.driver_worker.model_runner
+        runner.clear_teacher_kv(pair_id)
+
     def sleep(self, level: int = 1, mode: PauseMode = "abort"):
         """
         Put the engine to sleep. The engine should not process any requests.

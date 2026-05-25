@@ -23,6 +23,7 @@ def generate_intersection(
     sampling_params: SamplingParams,
     *,
     think_close_token_id: int = DEFAULT_THINK_CLOSE_ID,
+    external_teacher_kv_ids: Sequence[int | None] | None = None,
     use_tqdm: bool | Callable[..., tqdm] = True,
 ) -> list[RequestOutput]:
     """Run teacher-guided intersection sampling for pre-tokenized prompt pairs.
@@ -32,15 +33,33 @@ def generate_intersection(
     sequences are never included in the result (option 2: drop teacher output).
 
     Teacher prompts must be pre-built upstream.
+
+    ``external_teacher_kv_ids`` parallels ``pairs``: when entry ``i`` is an
+    int, the teacher row for pair ``i`` loads prefix KV from
+    ``llm.register_teacher_kv(external_teacher_kv_ids[i], bundle)`` after
+    prefill (post-prefill overwrite).
     """
     if not pairs:
         return []
+
+    if external_teacher_kv_ids is not None and len(external_teacher_kv_ids) != len(
+        pairs
+    ):
+        raise ValueError(
+            "external_teacher_kv_ids must have the same length as pairs "
+            f"({len(external_teacher_kv_ids)} vs {len(pairs)})"
+        )
 
     prompts: list[TokensPrompt] = []
     params: list[SamplingParams] = []
     n_pairs = len(pairs)
 
     for pair_id, (s_ids, t_ids) in enumerate(pairs):
+        external_kv_id = (
+            None
+            if external_teacher_kv_ids is None
+            else external_teacher_kv_ids[pair_id]
+        )
         sp = sampling_params.clone()
         sp.extra_args = {
             **(sp.extra_args or {}),
@@ -57,6 +76,7 @@ def generate_intersection(
                 role="teacher",
                 pair_id=pair_id,
                 think_close_token_id=think_close_token_id,
+                external_teacher_kv_id=external_kv_id,
             ),
         }
         prompts.append(TokensPrompt(prompt_token_ids=list(s_ids)))
