@@ -189,6 +189,8 @@ class SamplerOutput:
     # PLACEHOLDER_TOKEN_ID (-1 by default) is used for padding.
     sampled_token_ids: torch.Tensor
     logprobs_tensors: LogprobsTensors | None
+    # (num_pairs,) bool mask for inside-think intersection rows this step.
+    intersection_disjoint_mask: torch.Tensor | None = None
 
 
 @dataclass
@@ -264,6 +266,9 @@ class ModelRunnerOutput:
 
     # req_id -> num_nans_in_logits
     num_nans_in_logits: dict[str, int] | None = None
+
+    # req_id -> cumulative inside-think disjoint-nucleus steps (student rows).
+    intersection_disjoint_count: dict[str, int] | None = None
 
     # information related to cudagraph execution
     cudagraph_stats: CUDAGraphStat | None = None

@@ -99,7 +99,9 @@ class Sampler(nn.Module):
             logits, sampling_metadata, predict_bonus_token
         )
         # Sample the next token.
-        sampled, processed_logprobs = self.sample(logits, sampling_metadata)
+        sampled, processed_logprobs, intersection_disjoint_mask = self.sample(
+            logits, sampling_metadata
+        )
         if processed_logprobs is not None:
             raw_logprobs = processed_logprobs
         # Convert sampled token ids to int64 (long) type to ensure compatibility
@@ -145,6 +147,7 @@ class Sampler(nn.Module):
             # token per request.
             sampled_token_ids=sampled.unsqueeze(-1),
             logprobs_tensors=logprobs_tensors,
+            intersection_disjoint_mask=intersection_disjoint_mask,
         )
         return sampler_output
 
@@ -245,11 +248,12 @@ class Sampler(nn.Module):
         logits: torch.Tensor,
         sampling_metadata: SamplingMetadata,
         logprobs_mode_override: LogprobsMode | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Sample logits based on sampling metadata.
 
-        The various logits processing functions called in this method
-        may update the logits tensor in-place.
+        Returns:
+            sampled token ids, optional processed logprobs, and optional
+            (num_pairs,) disjoint mask for intersection sampling rows.
         """
 
         logprobs_mode = logprobs_mode_override or self.logprobs_mode
@@ -268,7 +272,7 @@ class Sampler(nn.Module):
                         processed_logprobs = logits
                     elif logprobs_mode == "processed_logprobs":
                         processed_logprobs = self.compute_logprobs(logits)
-                return greedy_sampled, processed_logprobs
+                return greedy_sampled, processed_logprobs, None
 
         assert sampling_metadata.temperature is not None
 
@@ -306,10 +310,23 @@ class Sampler(nn.Module):
             t_rows = pairs[:, 1].long()
             s_probs = probs.index_select(0, s_rows)
             t_probs = probs.index_select(0, t_rows)
-            pair_tokens = intersection_sample_pairs(s_probs, t_probs)
+            s_full_probs = None
+            disjoint_mode = sampling_metadata.intersection_disjoint_mode or "student"
+            if disjoint_mode == "student_on_teacher":
+                # Only pay the extra full-vocab softmax when this mode needs it.
+                s_full_logits = logits.index_select(0, s_rows)
+                s_full_probs = s_full_logits.softmax(dim=-1, dtype=torch.float32)
+            pair_tokens, disjoint_mask = intersection_sample_pairs(
+                s_probs,
+                t_probs,
+                disjoint_mode=disjoint_mode,
+                s_full_probs=s_full_probs,
+            )
             random_sampled[s_rows] = pair_tokens
             random_sampled[t_rows] = pair_tokens
+            intersection_disjoint_mask = disjoint_mask
         else:
+            intersection_disjoint_mask = None
             random_sampled, processed_logprobs = self.topk_topp_sampler(
                 logits,
                 sampling_metadata.generators,
@@ -318,7 +335,7 @@ class Sampler(nn.Module):
             )
 
         if greedy_sampled is None:
-            return random_sampled, processed_logprobs
+            return random_sampled, processed_logprobs, intersection_disjoint_mask
 
         sampled = torch.where(
             sampling_metadata.temperature < _SAMPLING_EPS,
@@ -326,7 +343,7 @@ class Sampler(nn.Module):
             random_sampled,
             out=greedy_sampled,  # Reuse tensor
         )
-        return sampled, processed_logprobs
+        return sampled, processed_logprobs, intersection_disjoint_mask
 
     @staticmethod
     def compute_logprobs(logits: torch.Tensor) -> torch.Tensor:

@@ -10,8 +10,10 @@ from tqdm.auto import tqdm
 from vllm.entrypoints.llm import LLM
 from vllm.inputs import TokensPrompt
 from vllm.intersection.extra_args import (
+    DEFAULT_INTERSECTION_DISJOINT_MODE,
     DEFAULT_THINK_CLOSE_ID,
     intersection_extra_args,
+    validate_disjoint_mode,
 )
 from vllm.outputs import RequestOutput
 from vllm.sampling_params import SamplingParams
@@ -24,6 +26,7 @@ def generate_intersection(
     *,
     think_close_token_id: int = DEFAULT_THINK_CLOSE_ID,
     external_teacher_kv_ids: Sequence[int | None] | None = None,
+    disjoint_mode: str = DEFAULT_INTERSECTION_DISJOINT_MODE,
     use_tqdm: bool | Callable[..., tqdm] = True,
 ) -> list[RequestOutput]:
     """Run teacher-guided intersection sampling for pre-tokenized prompt pairs.
@@ -38,6 +41,18 @@ def generate_intersection(
     int, the teacher row for pair ``i`` loads prefix KV from
     ``llm.register_teacher_kv(external_teacher_kv_ids[i], bundle)`` after
     prefill (post-prefill overwrite).
+
+    ``disjoint_mode`` controls inside-think steps where student and teacher
+    top-p nuclei do not overlap:
+
+    - ``student`` (default): sample from the student nucleus (legacy behavior)
+    - ``student_on_teacher``: sample from student mass renormalized over the
+      teacher nucleus (on-policy among teacher-feasible tokens)
+    - ``teacher_force_top``: take the teacher nucleus argmax (off-policy rescue)
+    - ``teacher_force_sample``: sample from the teacher nucleus
+
+    Finished student ``RequestOutput`` objects include ``intersection_n_disjoint``:
+    the count of inside-think steps where nuclei were disjoint.
     """
     if not pairs:
         return []
@@ -50,6 +65,7 @@ def generate_intersection(
             f"({len(external_teacher_kv_ids)} vs {len(pairs)})"
         )
 
+    disjoint_mode = validate_disjoint_mode(disjoint_mode)
     prompts: list[TokensPrompt] = []
     params: list[SamplingParams] = []
     n_pairs = len(pairs)
@@ -67,6 +83,7 @@ def generate_intersection(
                 role="student",
                 pair_id=pair_id,
                 think_close_token_id=think_close_token_id,
+                disjoint_mode=disjoint_mode,
             ),
         }
         tp = sampling_params.clone()
@@ -77,6 +94,7 @@ def generate_intersection(
                 pair_id=pair_id,
                 think_close_token_id=think_close_token_id,
                 external_teacher_kv_id=external_kv_id,
+                disjoint_mode=disjoint_mode,
             ),
         }
         prompts.append(TokensPrompt(prompt_token_ids=list(s_ids)))

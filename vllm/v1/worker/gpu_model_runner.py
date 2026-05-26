@@ -3501,6 +3501,15 @@ class GPUModelRunner(
                 logits=logits,
                 sampling_metadata=sampling_metadata,
             )
+            if (
+                sampler_output.sampled_token_ids is not None
+                and sampler_output.intersection_disjoint_mask is not None
+                and sampling_metadata.intersection_pairs is not None
+            ):
+                self.input_batch.record_intersection_disjoint(
+                    sampling_metadata.intersection_pairs,
+                    sampler_output.intersection_disjoint_mask,
+                )
             if sampler_output.sampled_token_ids is not None:
                 self.input_batch.update_intersection_phases(
                     sampler_output.sampled_token_ids
@@ -4627,6 +4636,11 @@ class GPUModelRunner(
                 if self.supports_mm_inputs
                 else None,
                 num_nans_in_logits=num_nans_in_logits,
+                intersection_disjoint_count=(
+                    self.input_batch.snapshot_intersection_disjoint_counts(
+                        self.input_batch.num_reqs
+                    )
+                ),
                 cudagraph_stats=cudagraph_stats,
                 routed_experts=None,
             )

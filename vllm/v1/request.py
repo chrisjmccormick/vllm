@@ -163,6 +163,9 @@ class Request:
         # indicates that the output is corrupted
         self.num_nans_in_logits = 0
 
+        # Inside-think intersection steps where student/teacher nuclei were disjoint.
+        self.intersection_n_disjoint = 0
+
         # The number of times this request has been preempted by the scheduler.
         self.num_preemptions = 0
 
