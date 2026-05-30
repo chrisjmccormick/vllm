@@ -26,6 +26,7 @@ def generate_intersection(
     *,
     think_close_token_id: int = DEFAULT_THINK_CLOSE_ID,
     external_teacher_kv_ids: Sequence[int | None] | None = None,
+    per_pair_max_tokens: Sequence[int] | None = None,
     disjoint_mode: str = DEFAULT_INTERSECTION_DISJOINT_MODE,
     use_tqdm: bool | Callable[..., tqdm] = True,
 ) -> list[RequestOutput]:
@@ -41,6 +42,11 @@ def generate_intersection(
     int, the teacher row for pair ``i`` loads prefix KV from
     ``llm.register_teacher_kv(external_teacher_kv_ids[i], bundle)`` after
     prefill (post-prefill overwrite).
+
+    ``per_pair_max_tokens`` parallels ``pairs``: when provided, overrides
+    ``sampling_params.max_tokens`` per pair on both student and teacher rows.
+    Use this for per-problem generation budgets without rebuilding the base
+    ``SamplingParams`` between calls.
 
     ``disjoint_mode`` controls inside-think steps where student and teacher
     top-p nuclei do not overlap:
@@ -63,6 +69,11 @@ def generate_intersection(
         raise ValueError(
             "external_teacher_kv_ids must have the same length as pairs "
             f"({len(external_teacher_kv_ids)} vs {len(pairs)})"
+        )
+    if per_pair_max_tokens is not None and len(per_pair_max_tokens) != len(pairs):
+        raise ValueError(
+            "per_pair_max_tokens must have the same length as pairs "
+            f"({len(per_pair_max_tokens)} vs {len(pairs)})"
         )
 
     disjoint_mode = validate_disjoint_mode(disjoint_mode)
@@ -97,6 +108,9 @@ def generate_intersection(
                 disjoint_mode=disjoint_mode,
             ),
         }
+        if per_pair_max_tokens is not None:
+            sp.max_tokens = int(per_pair_max_tokens[pair_id])
+            tp.max_tokens = int(per_pair_max_tokens[pair_id])
         prompts.append(TokensPrompt(prompt_token_ids=list(s_ids)))
         params.append(sp)
         prompts.append(TokensPrompt(prompt_token_ids=list(t_ids)))
