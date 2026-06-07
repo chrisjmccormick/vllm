@@ -305,6 +305,10 @@ class InputBatch:
         self.intersection_disjoint_count: dict[str, int] = {}
         self.think_close_token_id: dict[str, int] = {}
         self.external_teacher_kv_id: dict[str, int] = {}
+        # Disjoint-tally rows deferred from record_intersection_disjoint() and
+        # reconciled into the dict (one small sync) in snapshot_*. Kept on-device
+        # so the per-decode-step recording adds NO GPU->CPU sync.
+        self._pending_disjoint_rows: torch.Tensor | None = None
 
         # This is updated each time the batch constituents change.
         self.sampling_metadata = self._make_sampling_metadata()
@@ -1073,25 +1077,56 @@ class InputBatch:
         pairs: torch.Tensor,
         disjoint_mask: torch.Tensor,
     ) -> None:
-        """Increment per-student disjoint tally for pairs that were disjoint."""
+        """Stage this step's disjoint student rows for later reconciliation.
+
+        Hot path: runs every decode step. The previous implementation forced two
+        GPU->CPU syncs per step (``pairs.cpu().tolist()`` + ``disjoint_mask.cpu()``)
+        and then a Python ``bool()`` over every pair (one ``aten::is_nonzero`` per
+        pair per step), serializing decode and starving the GPU. Instead we select
+        the disjoint student rows on-device (no sync) and stash them; the single
+        small host transfer happens lazily in
+        :meth:`snapshot_intersection_disjoint_counts`, over only the disjoint rows.
+
+        Row indices are valid until the next ``condense`` (batch start); snapshot
+        runs later in the same step and flushes the stash, so a row index is never
+        carried across a reorder.
+        """
         if pairs.numel() == 0:
             return
-        mask = disjoint_mask.detach()
-        if mask.device.type != "cpu":
-            mask = mask.cpu()
-        for i, (s_idx, _) in enumerate(pairs.detach().cpu().tolist()):
-            if not bool(mask[i]):
-                continue
-            req_id = self._req_ids[s_idx]
-            if not req_id or self.intersection_role.get(req_id) != "student":
-                continue
-            self.intersection_disjoint_count[req_id] = (
-                self.intersection_disjoint_count.get(req_id, 0) + 1
+        # Scatter this step's disjoint flags into a per-row GPU accumulator —
+        # pure device-side, NO sync (boolean indexing / nonzero would force one).
+        # snapshot() copies the whole small row-vector once and reconciles.
+        if self._pending_disjoint_rows is None:
+            self._pending_disjoint_rows = pairs.new_zeros(
+                self.max_num_reqs, dtype=torch.long
             )
+        s_rows = pairs[:, 0].long()
+        self._pending_disjoint_rows.scatter_add_(
+            0, s_rows, disjoint_mask.to(torch.long)
+        )
 
     def snapshot_intersection_disjoint_counts(
         self, num_reqs: int
     ) -> dict[str, int] | None:
+        # Reconcile rows deferred by record_intersection_disjoint() into the
+        # per-request tally. This is the ONE place the disjoint telemetry touches
+        # the host: a single sync over only the disjoint rows (typically few),
+        # replacing the old per-step two-sync + per-pair Python loop.
+        pending = self._pending_disjoint_rows
+        if pending is not None:
+            self._pending_disjoint_rows = None
+            # One vectorized GPU->CPU copy of the row accumulator, then a plain
+            # Python reconcile over rows with a nonzero tally (no tensor ops, no
+            # per-element is_nonzero/item).
+            for s_idx, inc in enumerate(pending[:num_reqs].tolist()):
+                if not inc:
+                    continue
+                req_id = self._req_ids[s_idx]
+                if not req_id or self.intersection_role.get(req_id) != "student":
+                    continue
+                self.intersection_disjoint_count[req_id] = (
+                    self.intersection_disjoint_count.get(req_id, 0) + inc
+                )
         if not self.intersection_disjoint_count:
             return None
         out: dict[str, int] = {}
@@ -1109,18 +1144,30 @@ class InputBatch:
         if not self.intersection_inside_think:
             return
         num_reqs = self.num_reqs
+        # Gather the inside-think student rows + their think-close ids from the
+        # host-side dicts first (no sync), then pull their sampled tokens in ONE
+        # transfer. The old code did `int(sampled_token_ids[idx, 0].item())` per
+        # student per step — a GPU->CPU sync on every decode step for every
+        # student, on the critical path.
+        rows: list[int] = []
+        student_ids: list[str] = []
+        close_ids: list[int] = []
         for req_id in self._req_ids[:num_reqs]:
-            if not req_id:
-                continue
-            if self.intersection_role.get(req_id) != "student":
+            if not req_id or self.intersection_role.get(req_id) != "student":
                 continue
             if not self.intersection_inside_think.get(req_id, False):
                 continue
             idx = self.req_id_to_index.get(req_id)
             if idx is None:
                 continue
-            token = int(sampled_token_ids[idx, 0].item())
-            if token != self.think_close_token_id.get(req_id, 151649):
+            rows.append(idx)
+            student_ids.append(req_id)
+            close_ids.append(self.think_close_token_id.get(req_id, 151649))
+        if not rows:
+            return
+        tokens = sampled_token_ids[rows, 0].tolist()  # single GPU->CPU sync
+        for req_id, token, close_id in zip(student_ids, tokens, close_ids):
+            if token != close_id:
                 continue
             self.intersection_inside_think[req_id] = False
             pair_id = self.intersection_pair_id.get(req_id)
