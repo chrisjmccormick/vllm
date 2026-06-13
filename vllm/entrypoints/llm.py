@@ -1006,19 +1006,47 @@ class LLM(BeamSearchOfflineMixin, PoolingOfflineMixin):
             reset_running_requests, reset_connector
         )
 
+    def _teacher_kv_runner(self):
+        """Resolve the in-process V1 GPUModelRunner that hosts teacher-KV injection.
+
+        Injection requires the EngineCore IN-PROCESS on the V1 model runner. Both
+        are non-default on current vLLM, so set these BEFORE constructing the LLM:
+          - ``VLLM_ENABLE_V1_MULTIPROCESSING=0`` — else the EngineCore is a
+            subprocess and ``LLMEngine`` exposes no ``.model_executor``.
+          - ``VLLM_USE_V2_MODEL_RUNNER=0`` — the injection hooks live on the V1
+            runner (``vllm/v1/worker/gpu_model_runner.py``); the V2 runner has none.
+        """
+        engine = self.llm_engine
+        executor = getattr(engine, "model_executor", None)
+        if executor is None:
+            raise RuntimeError(
+                "Teacher-KV injection needs the EngineCore in-process; "
+                "set VLLM_ENABLE_V1_MULTIPROCESSING=0 before constructing the LLM."
+            )
+        driver = getattr(executor, "driver_worker", None)
+        for runner in (
+            getattr(driver, "model_runner", None),
+            getattr(getattr(driver, "worker", None), "model_runner", None),
+        ):
+            if runner is not None and hasattr(runner, "register_teacher_kv"):
+                return runner
+        raise RuntimeError(
+            "Active model runner lacks teacher-KV injection hooks (they live on the "
+            "V1 GPUModelRunner); set VLLM_USE_V2_MODEL_RUNNER=0 before the LLM."
+        )
+
     def register_teacher_kv(self, pair_id: int, bundle) -> None:
         """Register in-process teacher prefix KV for injection (single-GPU).
 
         See ``vllm.intersection.kv_bundle.TeacherKVBundle`` for the tensor
         contract. Use with ``generate_intersection(..., external_teacher_kv_ids=...)``.
+        Requires the env flags documented on :meth:`_teacher_kv_runner`.
         """
-        runner = self.llm_engine.model_executor.driver_worker.model_runner
-        runner.register_teacher_kv(pair_id, bundle)
+        self._teacher_kv_runner().register_teacher_kv(pair_id, bundle)
 
     def clear_teacher_kv(self, pair_id: int | None = None) -> None:
         """Clear staged teacher KV bundles on the worker."""
-        runner = self.llm_engine.model_executor.driver_worker.model_runner
-        runner.clear_teacher_kv(pair_id)
+        self._teacher_kv_runner().clear_teacher_kv(pair_id)
 
     def sleep(self, level: int = 1, mode: PauseMode = "abort"):
         """
