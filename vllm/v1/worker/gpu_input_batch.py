@@ -20,6 +20,16 @@ from vllm.intersection.extra_args import (
 # benchmarking mode.
 _INTERSECTION_ALWAYS = os.environ.get("VLLM_INTERSECTION_ALWAYS", "0") == "1"
 
+# Per-rollout disjoint-nucleus counting (the `intersection_n_disjoint` diagnostic).
+# OFF by default: it reconciles an on-device tally to the host EVERY decode step
+# (a GPU->CPU .tolist() in snapshot_intersection_disjoint_counts), which breaks
+# vLLM's async-scheduling overlap and costs ~14% of decode throughput on a
+# memory-bound model — far more than the intersection sampling math itself (~2.5%).
+# It is a diagnostic, not needed for mining. Set VLLM_INTERSECTION_DISJOINT_COUNTS=1
+# to re-enable (paying that cost). See vllm/intersection/README.md for the
+# measurement and the proper (deferred) fix.
+_DISJOINT_COUNTS = os.environ.get("VLLM_INTERSECTION_DISJOINT_COUNTS", "0") == "1"
+
 from vllm.config.reasoning import ReasoningConfig
 
 from vllm.lora.request import LoRARequest
@@ -1091,6 +1101,8 @@ class InputBatch:
         runs later in the same step and flushes the stash, so a row index is never
         carried across a reorder.
         """
+        if not _DISJOINT_COUNTS:
+            return  # diagnostic disabled by default — see _DISJOINT_COUNTS note above
         if pairs.numel() == 0:
             return
         # Scatter this step's disjoint flags into a per-row GPU accumulator —
@@ -1108,6 +1120,14 @@ class InputBatch:
     def snapshot_intersection_disjoint_counts(
         self, num_reqs: int
     ) -> dict[str, int] | None:
+        # OFF by default (_DISJOINT_COUNTS): the .tolist() below is a GPU->CPU sync
+        # on EVERY decode step — ~14% throughput on a memory-bound model. The
+        # `intersection_n_disjoint` it produces is a diagnostic, not needed for
+        # mining. Re-enable with VLLM_INTERSECTION_DISJOINT_COUNTS=1. The proper
+        # fix (defer the reconcile to request-finish) is deferred — see
+        # vllm/intersection/README.md.
+        if not _DISJOINT_COUNTS:
+            return None
         # Reconcile rows deferred by record_intersection_disjoint() into the
         # per-request tally. This is the ONE place the disjoint telemetry touches
         # the host: a single sync over only the disjoint rows (typically few),
